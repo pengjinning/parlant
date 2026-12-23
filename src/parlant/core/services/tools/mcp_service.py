@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-from ast import literal_eval
 from datetime import datetime, timezone
 import json
 from mailbox import FormatError
@@ -24,13 +23,14 @@ from typing import Any, Sequence, Mapping, Optional, Literal, Callable, Awaitabl
 from typing_extensions import override
 import asyncio
 import httpx
+import pydantic_core
 
 from fastmcp import FastMCP
 from fastmcp.tools import Tool as FastMCPTool
 from fastmcp.client import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
-from parlant.core.loggers import Logger
+from parlant.core.loggers import ScopedLogger, Logger
 from parlant.core.tools import (
     Tool,
     ToolError,
@@ -41,6 +41,7 @@ from parlant.core.tools import (
     ToolContext,
     ToolService,
     ToolParameterType,
+    split_arg_list as split_tool_arg_list,
 )
 from parlant.core.common import JSONSerializable
 from parlant.core.tracer import Tracer
@@ -148,7 +149,7 @@ class MCPToolClient(ToolService):
         port: int = DEFAULT_MCP_PORT,
     ) -> None:
         self._event_emitter_factory = event_emitter_factory
-        self._logger = logger
+        self._logger = ScopedLogger(logger, "MCPToolClient")
         self._tracer = tracer
         self._client: Client[StreamableHttpTransport] | None = None
         self._client_lock = asyncio.Lock()
@@ -479,7 +480,9 @@ def _deserialize_mcp_text(text: str) -> Any:
 def _deserialize_mcp_data(data: Any) -> Any:
     if isinstance(data, str):
         return _deserialize_mcp_text(data)
-    return data
+    # FastMCP hydrates structured results into its own objects (e.g. `Root`);
+    # tool results must be plain JSON for prompts, logs and storage.
+    return pydantic_core.to_jsonable_python(data)
 
 
 def resolve_ref(ref_: str, schema: dict[str, Any]) -> dict[str, Any]:
@@ -517,17 +520,7 @@ def parse_enum_def(def_: dict[str, Any]) -> ToolParameterDescriptor:
 
 
 def split_arg_list(argument: str | list[Any], item_type: str) -> list[str]:
-    if isinstance(argument, list):
-        return argument
-    if item_type in StringBasedTypes:
-        # literal_eval is used for protection against nesting of single/double quotes of str (and our enums are always strings)
-        return list(literal_eval(argument))
-    else:
-        # Split list is used for most types so we won't have to rely on the LLM to provide pythonic syntax
-        list_str = argument.strip()
-        if list_str.startswith("[") and list_str.endswith("]"):
-            return list_str[1:-1].split(", ")
-        raise ValueError(f"Invalid list format for argument '{argument}'")
+    return split_tool_arg_list(argument, str)
 
 
 def prepare_tool_arguments(

@@ -13,19 +13,23 @@
 # limitations under the License.
 
 import asyncio
-import os
 from typing import Any, AsyncIterator, Optional, TypedDict, cast
 from pymongo import AsyncMongoClient
-import pytest
 from typing_extensions import Self
-from lagom import Container
-from pytest import fixture, raises
+from parlant.core.container import Container
+from pytest import fixture, mark, raises
 
 from parlant.core.common import Version
 from parlant.adapters.db.mongo_db import MongoDocumentCollection, MongoDocumentDatabase
 from parlant.core.common import IdGenerator
 from parlant.core.customers import CustomerDocumentStore
-from parlant.core.persistence.common import Cursor, MigrationRequired, ObjectId, SortDirection
+from parlant.core.persistence.common import (
+    Cursor,
+    MigrationRequired,
+    ObjectId,
+    SortDirection,
+    Where,
+)
 from parlant.core.persistence.document_database import (
     BaseDocument,
     DocumentCollection,
@@ -50,16 +54,11 @@ async def pymongo_tasks_still_running() -> None:
 
 
 @fixture
-async def test_mongo_client() -> AsyncIterator[AsyncMongoClient[Any]]:
-    test_mongo_server = os.environ.get("TEST_MONGO_SERVER")
-    if test_mongo_server:
-        client = AsyncMongoClient[Any](test_mongo_server)
-        yield client
-        await client.close()
-        await pymongo_tasks_still_running()
-    else:
-        print("could not find `TEST_MONGO_SERVER` in environment, skipping mongo tests...")
-        raise pytest.skip()
+async def test_mongo_client(mongo_server_uri: str) -> AsyncIterator[AsyncMongoClient[Any]]:
+    client = AsyncMongoClient[Any](mongo_server_uri)
+    yield client
+    await client.close()
+    await pymongo_tasks_still_running()
 
 
 class MongoTestDocument(TypedDict, total=False):
@@ -67,6 +66,58 @@ class MongoTestDocument(TypedDict, total=False):
     creation_utc: str
     version: Version.String
     name: str
+
+
+@mark.parametrize("sort_direction", [SortDirection.ASC, SortDirection.DESC])
+@mark.parametrize("same_timestamp", [False, True])
+async def test_that_cursor_pagination_preserves_or_filters(
+    logger: Logger,
+    test_mongo_client: AsyncMongoClient[Any],
+    test_database_name: str,
+    sort_direction: SortDirection,
+    same_timestamp: bool,
+) -> None:
+    await test_mongo_client.drop_database(test_database_name)
+    filters: Where = {"$or": [{"name": {"$eq": "allowed"}}, {"name": {"$eq": "other"}}]}
+
+    async with MongoDocumentDatabase(test_mongo_client, test_database_name, logger) as database:
+        collection = await database.create_collection("test_collection", MongoTestDocument)
+        for index, (identifier, name) in enumerate(
+            [
+                ("a", "allowed"),
+                ("b", "excluded"),
+                ("c", "other"),
+                ("d", "excluded"),
+                ("e", "allowed"),
+            ]
+        ):
+            await collection.insert_one(
+                MongoTestDocument(
+                    id=ObjectId(identifier),
+                    creation_utc=f"2026-01-0{1 if same_timestamp else index + 1}T00:00:00Z",
+                    version=Version.String("1.0.0"),
+                    name=name,
+                )
+            )
+
+        identifiers = []
+        cursor = None
+        for _ in range(3):
+            result = await collection.find(
+                filters, limit=1, cursor=cursor, sort_direction=sort_direction
+            )
+            assert result.total_count == 3
+            assert len(result.items) == 1
+            assert result.items[0]["name"] in ("allowed", "other")
+            identifiers.append(result.items[0]["id"])
+            cursor = result.next_cursor
+            assert result.has_more == (len(identifiers) < 3)
+
+        assert cursor is None
+        assert identifiers == (
+            ["a", "c", "e"] if sort_direction == SortDirection.ASC else ["e", "c", "a"]
+        )
+        assert filters == {"$or": [{"name": {"$eq": "allowed"}}, {"name": {"$eq": "other"}}]}
 
 
 class DummyStore:
@@ -138,9 +189,16 @@ class DummyStore:
     ) -> FindResult[DummyDocumentV2]:
         if sort_direction is not None:
             return await self._collection.find(
-                {}, limit=limit, cursor=cursor, sort_direction=sort_direction
+                {},
+                limit=limit,
+                cursor=cursor,
+                sort_direction=sort_direction,
             )
-        return await self._collection.find({}, limit=limit, cursor=cursor)
+        return await self._collection.find(
+            {},
+            limit=limit,
+            cursor=cursor,
+        )
 
     async def create_dummy(self, name: str, additional_field: str = "default") -> DummyDocumentV2:
         from datetime import datetime, timezone
@@ -511,6 +569,121 @@ async def test_that_persistence_and_store_version_match_allows_store_to_open_whe
             assert meta_document["version"] == "2.0.0"
 
 
+class CountingDummyStore(DummyStore):
+    def __init__(self, database: MongoDocumentDatabase, allow_migration: bool = True):
+        super().__init__(database, allow_migration)
+        self.loaded_document_ids: list[str] = []
+
+    async def _document_loader(self, doc: BaseDocument) -> Optional[DummyStore.DummyDocumentV2]:
+        self.loaded_document_ids.append(str(doc["id"]))
+        return await super()._document_loader(doc)
+
+
+async def test_that_reopening_a_current_store_does_not_reload_its_documents(
+    container: Container,
+    test_mongo_client: AsyncMongoClient[Any],
+    test_database_name: str,
+) -> None:
+    await test_mongo_client.drop_database(test_database_name)
+
+    adb = test_mongo_client[test_database_name]
+    await adb.metadata.insert_one({"id": "meta_id", "version": "1.0.0"})
+    await adb.dummy_collection.insert_one({"id": "old_doc", "version": "1.0.0", "name": "Old"})
+
+    logger = container[Logger]
+
+    async with MongoDocumentDatabase(test_mongo_client, test_database_name, logger) as db:
+        async with CountingDummyStore(db, allow_migration=True) as migrating_store:
+            await migrating_store.create_dummy("new")
+
+        assert migrating_store.loaded_document_ids == ["old_doc"]
+
+    async with MongoDocumentDatabase(test_mongo_client, test_database_name, logger) as db:
+        async with CountingDummyStore(db, allow_migration=False) as current_store:
+            result = await current_store.list_dummy()
+
+        assert current_store.loaded_document_ids == []
+        assert {doc["id"] for doc in result.items} == {"old_doc", "dummy_new"}
+        assert all(doc["version"] == "2.0.0" for doc in result.items)
+
+
+async def test_that_documents_are_still_loaded_when_the_store_needs_migration(
+    container: Container,
+    test_mongo_client: AsyncMongoClient[Any],
+    test_database_name: str,
+) -> None:
+    await test_mongo_client.drop_database(test_database_name)
+
+    adb = test_mongo_client[test_database_name]
+    await adb.metadata.insert_one({"id": "meta_id", "version": "1.0.0"})
+    await adb.dummy_collection.insert_many(
+        [
+            {"id": "old_doc", "version": "1.0.0", "name": "Old"},
+            {"id": "current_doc", "version": "2.0.0", "name": "Current"},
+        ]
+    )
+
+    async with MongoDocumentDatabase(
+        test_mongo_client, test_database_name, container[Logger]
+    ) as db:
+        async with CountingDummyStore(db, allow_migration=True) as store:
+            result = await store.list_dummy()
+
+    assert sorted(store.loaded_document_ids) == ["current_doc", "old_doc"]
+    assert all(doc["version"] == "2.0.0" for doc in result.items)
+
+
+async def test_that_another_database_opened_inside_a_current_store_still_loads_its_documents(
+    container: Container,
+    test_mongo_client: AsyncMongoClient[Any],
+    test_database_name: str,
+) -> None:
+    other_database_name = f"{test_database_name}_other"
+    await test_mongo_client.drop_database(test_database_name)
+    await test_mongo_client.drop_database(other_database_name)
+
+    adb = test_mongo_client[test_database_name]
+    await adb.metadata.insert_one({"id": "meta_id", "version": "2.0.0"})
+    await test_mongo_client[other_database_name].other_collection.insert_one(
+        {"id": "other_doc", "version": "1.0.0", "name": "Other"}
+    )
+
+    logger = container[Logger]
+    other_loaded_ids: list[str] = []
+
+    async def other_loader(doc: BaseDocument) -> BaseDocument:
+        other_loaded_ids.append(str(doc["id"]))
+        return doc
+
+    class NestingStore(CountingDummyStore):
+        async def __aenter__(self) -> Self:
+            async with DocumentStoreMigrationHelper(
+                store=self,
+                database=self._database,
+                allow_migration=self.allow_migration,
+            ):
+                self._collection = await self._database.get_or_create_collection(
+                    name="dummy_collection",
+                    schema=DummyStore.DummyDocumentV2,
+                    document_loader=self._document_loader,
+                )
+                async with MongoDocumentDatabase(
+                    test_mongo_client, other_database_name, logger
+                ) as other_db:
+                    await other_db.get_collection("other_collection", BaseDocument, other_loader)
+
+            return self
+
+    try:
+        async with MongoDocumentDatabase(test_mongo_client, test_database_name, logger) as db:
+            async with NestingStore(db, allow_migration=False):
+                pass
+    finally:
+        await test_mongo_client.drop_database(other_database_name)
+
+    assert other_loaded_ids == ["other_doc"]
+
+
 async def test_that_collections_can_be_deleted(
     container: Container,
     test_mongo_client: AsyncMongoClient[Any],
@@ -565,9 +738,15 @@ async def test_that_dummy_documents_can_be_listed_with_pagination_limit(
             result = await dummy_store.list_dummy(limit=3)
 
             assert len(result.items) == 3
-            assert result.total_count == 4  # 3 returned items + 1 extra for has_more check
+            assert result.total_count == 5
             assert result.has_more
             assert result.next_cursor is not None
+
+            second_page = await dummy_store.list_dummy(limit=3, cursor=result.next_cursor)
+
+            assert len(second_page.items) == 2
+            assert second_page.total_count == 5
+            assert second_page.has_more is False
 
 
 async def test_that_dummy_documents_are_sorted_by_creation_time_descending(
@@ -623,7 +802,7 @@ async def test_that_dummy_documents_can_be_paginated_using_cursor(
 
             # Create cursor from doc1 (the oldest document, which will be first in asc order)
             # This should return the documents that come after it in the sorted list
-            cursor = Cursor(creation_utc=doc1["creation_utc"], id=doc1["id"])
+            cursor = Cursor(sort_value=doc1["creation_utc"], id=doc1["id"])
 
             # Find documents after cursor
             result = await dummy_store.list_dummy(cursor=cursor)
@@ -1020,7 +1199,7 @@ async def test_that_cursor_pagination_uses_document_id_as_tiebreaker(
 
         assert len(first_page.items) == 1
         assert first_page.items[0]["id"] == ObjectId("doc1")
-        assert first_page.next_cursor == Cursor(creation_utc=creation_utc, id=ObjectId("doc1"))
+        assert first_page.next_cursor == Cursor(sort_value=creation_utc, id=ObjectId("doc1"))
 
         second_page = await collection.find(
             {},
@@ -1239,9 +1418,9 @@ async def test_that_session_store_creates_indexes_for_session_hot_paths(
             session_index_keys = await index_keys(session_collection)
             event_index_keys = await index_keys(event_collection)
 
-            assert (("creation_utc", 1),) in session_index_keys
             assert (("id", 1),) in session_index_keys
             assert (("creation_utc", 1), ("id", 1)) in session_index_keys
+            assert (("modified_utc", 1), ("id", 1)) in session_index_keys
             assert (
                 ("agent_id", 1),
                 ("creation_utc", 1),
@@ -1253,9 +1432,9 @@ async def test_that_session_store_creates_indexes_for_session_hot_paths(
                 ("id", 1),
             ) in session_index_keys
 
-            assert (("creation_utc", 1),) in event_index_keys
             assert (("id", 1),) in event_index_keys
             assert (("session_id", 1), ("offset", 1)) in event_index_keys
+            assert (("modified_utc", 1), ("session_id", 1)) in event_index_keys
             assert (("session_id", 1), ("deleted", 1), ("offset", 1)) in event_index_keys
 
 
@@ -1283,13 +1462,12 @@ async def test_that_customer_store_creates_indexes_for_customer_and_tag_lookups(
             customer_index_keys = await index_keys(customer_collection)
             tag_association_index_keys = await index_keys(tag_association_collection)
 
-            assert (("creation_utc", 1),) in customer_index_keys
             assert (("id", 1),) in customer_index_keys
+            assert (("modified_utc", 1), ("id", 1)) in customer_index_keys
 
-            assert (("creation_utc", 1),) in tag_association_index_keys
             assert (("customer_id", 1),) in tag_association_index_keys
-            assert (("tag_id", 1),) in tag_association_index_keys
+            assert (("group_id", 1),) in tag_association_index_keys
             assert (
                 ("customer_id", 1),
-                ("tag_id", 1),
+                ("group_id", 1),
             ) in tag_association_index_keys

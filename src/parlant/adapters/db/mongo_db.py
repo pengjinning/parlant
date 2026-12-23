@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import deepcopy
 from typing import Any, Awaitable, Callable, Optional, Sequence
 from bson import CodecOptions
 from typing_extensions import Self
-from parlant.core.loggers import Logger
+from parlant.core.loggers import ScopedLogger, Logger
 from parlant.core.persistence.common import Cursor, SortDirection, Where, ObjectId
+from parlant.core.persistence.document_database_helper import documents_are_current
 from parlant.core.persistence.document_database import (
     CollectionIndex,
     CollectionSort,
@@ -44,7 +46,7 @@ class MongoDocumentDatabase(DocumentDatabase):
         self.mongo_client: AsyncMongoClient[Any] = mongo_client
         self.database_name = database_name
 
-        self._logger = logger
+        self._logger = ScopedLogger(logger, "MongoDocumentDatabase")
 
         self._database: Optional[AsyncDatabase[Any]] = None
         self._collections: dict[str, MongoDocumentCollection[Any]] = {}
@@ -90,20 +92,47 @@ class MongoDocumentDatabase(DocumentDatabase):
         )
 
         failed_migrations_collection_name = f"{self.database_name}_{name}_failed_migrations"
-        collection_existing_documents = result_collection.find({})
         if failed_migrations_collection_name in await self._database.list_collection_names():
             self._logger.info(f"deleting old `{failed_migrations_collection_name}` collection")
             await self.delete_collection(failed_migrations_collection_name)
 
+        # A store whose recorded version matches the running one has nothing to
+        # migrate, so skip reading every document back through its loader.
+        if not documents_are_current(self, name):
+            await self._load_existing_documents(
+                result_collection, failed_migrations_collection_name, schema, document_loader
+            )
+
+        self._collections[name] = MongoDocumentCollection(self, result_collection)
+        await self._collections[name].ensure_indexes(
+            [
+                CollectionIndex(
+                    fields=(
+                        ("creation_utc", SortDirection.ASC),
+                        ("id", SortDirection.ASC),
+                    )
+                )
+            ]
+        )
+        return self._collections[name]
+
+    async def _load_existing_documents(
+        self,
+        result_collection: AsyncCollection[Any],
+        failed_migrations_collection_name: str,
+        schema: type[TDocument],
+        document_loader: Callable[[BaseDocument], Awaitable[TDocument | None]],
+    ) -> None:
+        collection_existing_documents = result_collection.find({})
         failed_migration_collection: Optional[DocumentCollection[TDocument]] = None
         async for doc in collection_existing_documents:
             try:
-                original_version = doc.get("version")
+                # Loaders may mutate nested fields in place. Keep the original
+                # snapshot for comparison and for matching the stored document.
+                original_doc = deepcopy(doc)
                 if loaded_doc := await document_loader(doc):
-                    # Only rewrite if the document was actually migrated (version changed or new dict created)
-                    if loaded_doc is not doc or loaded_doc.get("version") != original_version:
-                        # Use _id for efficient lookup instead of the full document
-                        await result_collection.replace_one({"_id": doc["_id"]}, loaded_doc)
+                    if loaded_doc != original_doc:
+                        await result_collection.replace_one(original_doc, loaded_doc)
                     continue
 
                 if failed_migration_collection is None:
@@ -130,19 +159,6 @@ class MongoDocumentDatabase(DocumentDatabase):
                     f"failed to load document '{doc}' with error: {e}. Added to `{failed_migrations_collection_name}` collection."
                 )
                 await failed_migration_collection.insert_one(doc)
-
-        self._collections[name] = MongoDocumentCollection(self, result_collection)
-        await self._collections[name].ensure_indexes(
-            [
-                CollectionIndex(
-                    fields=(
-                        ("creation_utc", SortDirection.ASC),
-                        ("id", SortDirection.ASC),
-                    )
-                )
-            ]
-        )
-        return self._collections[name]
 
     async def get_or_create_collection(
         self,
@@ -190,31 +206,32 @@ class MongoDocumentCollection(DocumentCollection[TDocument]):
         cursor: Optional[Cursor] = None,
         sort_direction: Optional[SortDirection] = None,
     ) -> FindResult[TDocument]:
-        query = dict(filters) if filters else {}
+        base_query = dict(filters) if filters else {}
+        query = dict(base_query)
         sort_direction = sort_direction or SortDirection.ASC
 
         if cursor is not None:
             if sort_direction == SortDirection.DESC:
                 cursor_conditions = [
-                    {"creation_utc": {"$lt": cursor.creation_utc}},
+                    {"creation_utc": {"$lt": cursor.sort_value}},
                     {
                         "$and": [
-                            {"creation_utc": cursor.creation_utc},
+                            {"creation_utc": cursor.sort_value},
                             {"id": {"$lt": cursor.id}},
                         ]
                     },
                 ]
             else:
                 cursor_conditions = [
-                    {"creation_utc": {"$gt": cursor.creation_utc}},
+                    {"creation_utc": {"$gt": cursor.sort_value}},
                     {
                         "$and": [
-                            {"creation_utc": cursor.creation_utc},
+                            {"creation_utc": cursor.sort_value},
                             {"id": {"$gt": cursor.id}},
                         ]
                     },
                 ]
-            query["$or"] = cursor_conditions
+            query = {"$and": [base_query, {"$or": cursor_conditions}]}
 
         # Sort by creation_utc with id as tiebreaker according to sort_direction
         sort_order = -1 if sort_direction == SortDirection.DESC else 1
@@ -232,7 +249,7 @@ class MongoDocumentCollection(DocumentCollection[TDocument]):
         # Calculate pagination metadata
         has_more = False
         next_cursor = None
-        total_count = len(items)
+        total_count = await self._collection.count_documents(base_query)
 
         if limit and len(items) > limit:
             has_more = True
@@ -242,7 +259,7 @@ class MongoDocumentCollection(DocumentCollection[TDocument]):
             if items:
                 last_item = items[-1]
                 next_cursor = Cursor(
-                    creation_utc=str(last_item.get("creation_utc", "")),
+                    sort_value=str(last_item.get("creation_utc", "")),
                     id=ObjectId(str(last_item.get("id", ""))),
                 )
 
@@ -289,7 +306,16 @@ class MongoDocumentCollection(DocumentCollection[TDocument]):
         upsert: bool = False,
     ) -> UpdateResult[TDocument]:
         update_result = await self._collection.update_one(filters, {"$set": params}, upsert)
-        result_document = await self._collection.find_one(filters)
+        result_document: TDocument | None = None
+        if update_result.matched_count or upsert:
+            identifier = params.get("id")
+            if identifier is None:
+                id_filter = filters.get("id")
+                if isinstance(id_filter, dict):
+                    identifier = id_filter.get("$eq")
+            if identifier is not None:
+                result_document = await self._collection.find_one({"id": {"$eq": identifier}})
+
         return UpdateResult[TDocument](
             update_result.acknowledged,
             update_result.matched_count,

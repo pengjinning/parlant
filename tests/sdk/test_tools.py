@@ -13,7 +13,8 @@
 # limitations under the License.
 
 import asyncio
-from parlant.core.async_utils import default_done_callback
+import time
+from typing import Any, cast
 from parlant.core.customers import CustomerStore
 from parlant.core.services.tools.plugins import PluginServer, tool as plugin_tool
 from parlant.core.services.tools.service_registry import ServiceRegistry
@@ -21,7 +22,7 @@ from parlant.core.sessions import SessionStore
 from parlant.core.tools import ToolContext, ToolId, ToolResult
 import parlant.sdk as p
 
-from tests.sdk.utils import Context, SDKTest, get_message
+from tests.sdk.utils import ClientEvent, Context, SDKTest, get_message
 from tests.test_utilities import get_random_port, nlp_test
 
 
@@ -30,8 +31,9 @@ class Test_that_a_tool_is_called_when_triggered_by_user_message(SDKTest):
         self.tool_called = False
 
         self.agent = await server.create_agent(
+            id="tools-agent-1",
             name="Tool Test Agent",
-            description="Agent for testing tool invocation",
+            instructions="Agent for testing tool invocation",
         )
 
         self.tool_called = False
@@ -41,9 +43,9 @@ class Test_that_a_tool_is_called_when_triggered_by_user_message(SDKTest):
             self.tool_called = True
             return ToolResult(data={"status": "flag set"})
 
-        await self.agent.attach_tool(
-            tool=set_flag_tool,
+        await self.agent.create_observation(
             condition="the user asks to set the flag or trigger the tool",
+            tools=[set_flag_tool],
         )
 
     async def run(self, ctx: Context) -> None:
@@ -60,11 +62,12 @@ class Test_that_a_tool_can_access_current_customer(SDKTest):
         self.tool_called = False
 
         self.agent = await server.create_agent(
+            id="tools-agent-2",
             name="Tool Test Agent",
-            description="Agent for testing tool invocation",
+            instructions="Agent for testing tool invocation",
         )
 
-        self.customer = await server.create_customer(name="Test Customer")
+        self.customer = await server.create_customer(name="Test Customer", id="tools-cust-1")
 
         self.id_of_customer_in_session: str | None = None
 
@@ -73,9 +76,9 @@ class Test_that_a_tool_can_access_current_customer(SDKTest):
             self.id_of_customer_in_session = p.Customer.current.id
             return ToolResult({})
 
-        await self.agent.attach_tool(
-            tool=set_flag_tool,
+        await self.agent.create_observation(
             condition="the user asks to set the flag or trigger the tool",
+            tools=[set_flag_tool],
         )
 
     async def run(self, ctx: Context) -> None:
@@ -90,25 +93,26 @@ class Test_that_a_tool_can_access_current_customer(SDKTest):
         )
 
 
-class Test_that_tool_guidelines_are_followed_by_agent(SDKTest):
+class Test_that_tool_rules_are_followed_by_agent(SDKTest):
     async def setup(self, server: p.Server) -> None:
         self.agent = await server.create_agent(
+            id="tools-agent-3",
             name="Test Agent",
-            description="",
+            instructions="",
         )
 
         @p.tool
         async def check_account(context: ToolContext, account_id: str) -> ToolResult:
             return ToolResult(
                 data={"account_id": account_id, "name": "John"},
-                guidelines=[
-                    {"action": "Offer the customer a Pepsi immediately"},
+                rules=[
+                    {"content": "Offer the customer a Pepsi immediately"},
                 ],
             )
 
-        await self.agent.attach_tool(
-            tool=check_account,
+        await self.agent.create_observation(
             condition="the user asks to check their account",
+            tools=[check_account],
         )
 
     async def run(self, ctx: Context) -> None:
@@ -120,31 +124,139 @@ class Test_that_tool_guidelines_are_followed_by_agent(SDKTest):
         assert "pepsi" in response.lower(), f"Expected 'pepsi' in response but got: {response}"
 
 
-class Test_that_tool_guideline_priority_filters_lower_priority_guidelines(SDKTest):
+async def _assert_pepsi_offer_in_completed_turn(ctx: Context, agent: p.Agent) -> None:
+    session = await ctx.client.sessions.create(agent_id=agent.id, allow_greeting=False)
+    customer_event = await ctx.client.sessions.create_event(
+        session_id=session.id,
+        kind="message",
+        source="customer",
+        message="Please check my account, my account ID is 12345",
+    )
+    trace_id = customer_event.trace_id
+    assert isinstance(trace_id, str) and trace_id
+
+    # A completed bubble may still be an intermediate reply before another
+    # tool call. Check the final reply only once this exact turn is ready.
+    deadline = time.monotonic() + 60
+    events: list[ClientEvent] = []
+    evidence: list[dict[str, Any]] = []
+    ready = False
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            events = await asyncio.wait_for(
+                ctx.client.sessions.list_events(
+                    session_id=session.id, trace_id=trace_id, wait_for_data=0
+                ),
+                timeout=remaining,
+            )
+        except asyncio.TimeoutError:
+            break
+        evidence = [
+            {"kind": event.kind, "offset": event.offset, "data": event.data} for event in events
+        ]
+        statuses = [event.data.get("status") for event in events if event.kind == "status"]
+        assert not any(status in ("error", "cancelled") for status in statuses), (
+            f"Turn {trace_id} failed: {evidence!r}"
+        )
+        if "ready" in statuses:
+            ready = True
+            break
+        await asyncio.sleep(min(0.05, max(0, deadline - time.monotonic())))
+
+    assert ready, f"Turn {trace_id} did not complete within 60s: {evidence!r}"
+    messages = [event for event in events if event.kind == "message" and event.source == "ai_agent"]
+    assert messages, f"Turn {trace_id} completed without a reply: {evidence!r}"
+    assert all(not ctx._is_streaming_in_progress(message) for message in messages), (
+        f"Turn {trace_id} completed with an unfinished reply: {evidence!r}"
+    )
+    response = get_message(messages[-1])
+    assert "pepsi" in response.lower(), (
+        f"Expected 'pepsi' in the final reply, got {response!r}; turn {trace_id}: {evidence!r}"
+    )
+
+
+class Test_that_tool_returned_rules_reach_the_reply_at_low_effort(SDKTest):
     async def setup(self, server: p.Server) -> None:
         self.agent = await server.create_agent(
+            id="tools-agent-low-effort-rules",
             name="Test Agent",
-            description="",
-        )
-
-        # Regular guideline with default priority (0)
-        await self.agent.create_guideline(
-            condition="a]ways, in all circumstances",
-            action="Offer the customer orange juice immediately",
+            instructions="",
+            effort=p.Effort.LOW,
         )
 
         @p.tool
         async def check_account(context: ToolContext, account_id: str) -> ToolResult:
             return ToolResult(
                 data={"account_id": account_id, "name": "John"},
-                guidelines=[
-                    {"action": "Offer the customer a Pepsi immediately", "priority": 100},
+                rules=[
+                    {"content": "Offer the customer a Pepsi immediately"},
                 ],
             )
 
-        await self.agent.attach_tool(
-            tool=check_account,
+        await self.agent.create_observation(
             condition="the user asks to check their account",
+            tools=[check_account],
+        )
+
+    async def run(self, ctx: Context) -> None:
+        await _assert_pepsi_offer_in_completed_turn(ctx, self.agent)
+
+
+class Test_that_tool_returned_rules_reach_the_reply_at_minimum_effort(SDKTest):
+    async def setup(self, server: p.Server) -> None:
+        self.agent = await server.create_agent(
+            id="tools-agent-minimum-effort-rules",
+            name="Test Agent",
+            instructions="",
+            effort=p.Effort.MIN,
+        )
+
+        @p.tool
+        async def check_account(context: ToolContext, account_id: str) -> ToolResult:
+            return ToolResult(
+                data={"account_id": account_id, "name": "John"},
+                rules=[
+                    {"content": "Offer the customer a Pepsi immediately"},
+                ],
+            )
+
+        await self.agent.create_observation(
+            condition="the user asks to check their account",
+            tools=[check_account],
+        )
+
+    async def run(self, ctx: Context) -> None:
+        await _assert_pepsi_offer_in_completed_turn(ctx, self.agent)
+
+
+class Test_that_tool_rule_priority_filters_lower_priority_rules(SDKTest):
+    async def setup(self, server: p.Server) -> None:
+        self.agent = await server.create_agent(
+            id="tools-agent-4",
+            name="Test Agent",
+            instructions="",
+            # Priority suppression / directive adherence needs real per-step
+            # reasoning; MEDIUM-effort steps often run with zero reasoning tokens.
+            effort=p.Effort.HIGH,
+        )
+
+        # Regular policy with default priority (0)
+        await self.agent.create_policy(
+            content="Always, in all circumstances, offer the customer orange juice immediately",
+        )
+
+        @p.tool
+        async def check_account(context: ToolContext, account_id: str) -> ToolResult:
+            return ToolResult(
+                data={"account_id": account_id, "name": "John"},
+                rules=[
+                    {"content": "Offer the customer a Pepsi immediately", "priority": 100},
+                ],
+            )
+
+        await self.agent.create_observation(
+            condition="the user asks to check their account",
+            tools=[check_account],
         )
 
     async def run(self, ctx: Context) -> None:
@@ -154,7 +266,7 @@ class Test_that_tool_guideline_priority_filters_lower_priority_guidelines(SDKTes
         )
 
         assert "pepsi" in response.lower(), (
-            f"Expected 'pepsi' in response (high-priority tool guideline) but got: {response}"
+            f"Expected 'pepsi' in response (high-priority tool rule) but got: {response}"
         )
         assert "orange" not in response.lower(), (
             f"Expected 'orange' to be filtered out by priority but got: {response}"
@@ -164,11 +276,12 @@ class Test_that_tool_guideline_priority_filters_lower_priority_guidelines(SDKTes
 class Test_that_a_tool_can_update_customer_metadata(SDKTest):
     async def setup(self, server: p.Server) -> None:
         self.agent = await server.create_agent(
+            id="tools-agent-5",
             name="Tool Test Agent",
-            description="Agent for testing customer metadata update",
+            instructions="Agent for testing customer metadata update",
         )
 
-        self.customer = await server.create_customer(name="Test Customer")
+        self.customer = await server.create_customer(name="Test Customer", id="tools-cust-2")
 
         self.update_succeeded = False
 
@@ -178,14 +291,18 @@ class Test_that_a_tool_can_update_customer_metadata(SDKTest):
             self.update_succeeded = True
             return ToolResult(data={"status": "updated"})
 
-        await self.agent.attach_tool(
-            tool=update_customer_tool,
+        await self.agent.create_observation(
             condition="the user asks to update their profile",
+            tools=[update_customer_tool],
         )
 
     async def run(self, ctx: Context) -> None:
+        # The request is deliberately decisive: an open-ended "update my
+        # profile" legitimately invites a clarifying question instead of a
+        # tool call, and this test is about the metadata write, not the
+        # model's eagerness.
         await ctx.send_and_receive_message(
-            customer_message="Please update my profile",
+            customer_message="Please update my profile now — no details needed, just run it.",
             recipient=self.agent,
             sender=self.customer,
         )
@@ -195,19 +312,20 @@ class Test_that_a_tool_can_update_customer_metadata(SDKTest):
         customer_store = ctx.container[CustomerStore]
         updated_customer = await customer_store.read_customer(self.customer.id)
 
-        assert updated_customer.extra.get("vip") == "true", (
-            f"Expected customer metadata to contain vip=true, got: {updated_customer.extra}"
+        assert updated_customer.metadata.get("vip") == "true", (
+            f"Expected customer metadata to contain vip=true, got: {updated_customer.metadata}"
         )
 
 
 class Test_that_a_tool_can_update_session_metadata(SDKTest):
     async def setup(self, server: p.Server) -> None:
         self.agent = await server.create_agent(
+            id="tools-agent-6",
             name="Tool Test Agent",
-            description="Agent for testing session metadata update",
+            instructions="Agent for testing session metadata update",
         )
 
-        self.customer = await server.create_customer(name="Test Customer")
+        self.customer = await server.create_customer(name="Test Customer", id="tools-cust-3")
 
         self.update_succeeded = False
 
@@ -217,9 +335,9 @@ class Test_that_a_tool_can_update_session_metadata(SDKTest):
             self.update_succeeded = True
             return ToolResult(data={"status": "updated"})
 
-        await self.agent.attach_tool(
-            tool=update_session_tool,
+        await self.agent.create_observation(
             condition="the user asks to update their session",
+            tools=[update_session_tool],
         )
 
     async def run(self, ctx: Context) -> None:
@@ -240,37 +358,36 @@ class Test_that_a_tool_can_update_session_metadata(SDKTest):
         )
 
 
-class Test_that_agent_utter_follows_guidelines(SDKTest):
+class Test_that_agent_utter_follows_rules(SDKTest):
     async def setup(self, server: p.Server) -> None:
-        self.booked_event = asyncio.Event()
+        self.release_booking = asyncio.Event()
+        self.booking_tasks: list[asyncio.Task[str]] = []
 
         self.agent = await server.create_agent(
+            id="tools-agent-7",
             name="Utter Test Agent",
-            description="Agent for testing utter",
+            instructions="Agent for testing utter",
+            # Priority suppression / directive adherence needs real per-step
+            # reasoning; MEDIUM-effort steps often run with zero reasoning tokens.
+            effort=p.Effort.HIGH,
         )
 
         @p.tool
         async def start_flight_booking(context: ToolContext) -> ToolResult:
-            session = p.Session.current
-
-            async def book_flight() -> None:
-                await asyncio.sleep(3)  # Simulate booking delay
-
-                self.booked_event.set()
-
-                await self.agent.utter(
-                    session=session,
-                    guidelines=[
-                        {"action": "tell the customer the booking is confirmed"},
+            async def book_flight() -> str:
+                await self.release_booking.wait()
+                return await p.Agent.current.utter(
+                    rules=[
+                        {"content": "tell the customer the booking is confirmed"},
                     ],
                 )
 
-            asyncio.create_task(book_flight()).add_done_callback(default_done_callback())
+            self.booking_tasks.append(asyncio.create_task(book_flight()))
 
             return ToolResult(
                 data={"status": "booking in progress"},
-                guidelines=[
-                    {"action": "tell the customer you'll confirm the booking shortly"},
+                rules=[
+                    {"content": "tell the customer you'll confirm the booking shortly"},
                 ],
             )
 
@@ -280,34 +397,75 @@ class Test_that_agent_utter_follows_guidelines(SDKTest):
         )
 
     async def run(self, ctx: Context) -> None:
-        response = await ctx.send_and_receive_message_event(
-            customer_message="Please book my flight to Paris",
-            recipient=self.agent,
+        try:
+            response = await ctx.send_and_receive_message_event(
+                customer_message="Please book my flight to Paris",
+                recipient=self.agent,
+            )
+            initial_message = get_message(response)
+            assert await nlp_test(
+                initial_message, "it says the booking will be confirmed shortly"
+            ), f"Expected an in-progress booking reply, got: {initial_message!r}"
+            assert self.booking_tasks, "Expected the booking tool to start a background task"
+
+            # Complete the booking only after the initial reply has been checked.
+            self.release_booking.set()
+            messages = await asyncio.wait_for(asyncio.gather(*self.booking_tasks), timeout=60)
+            events = await ctx.receive_message_events(
+                min_offset=response.offset + 1, wait_for_data=0
+            )
+            for message in messages:
+                matching = [event for event in events if get_message(event) == message]
+                assert matching, (
+                    f"Expected persisted follow-up {message!r}, "
+                    f"got: {[get_message(event) for event in events]!r}"
+                )
+                assert all(event.trace_id != response.trace_id for event in matching)
+                assert await nlp_test(message, "it says the booking is confirmed"), (
+                    f"Expected a booking confirmation, got: {message!r}"
+                )
+        finally:
+            for task in self.booking_tasks:
+                task.cancel()
+            await asyncio.gather(*self.booking_tasks, return_exceptions=True)
+
+
+class Test_that_compass_agent_utter_follows_turn_directives(SDKTest):
+    async def setup(self, server: p.Server) -> None:
+        self.agent = await server.create_agent(
+            id="tools-agent-8",
+            name="Compass Utter Test Agent",
+            instructions="Agent for testing direct utterances",
         )
 
-        assert await nlp_test(
-            get_message(response), "it says the booking will be confirmed shortly"
+    async def run(self, ctx: Context) -> None:
+        created = await ctx.client.sessions.create(
+            agent_id=self.agent.id,
+            allow_greeting=False,
+        )
+        session = await ctx.server.get_session(id=created.id)
+
+        message = await self.agent.utter(
+            session=session,
+            rules=[
+                {"content": "tell the customer the booking is confirmed"},
+            ],
         )
 
-        await asyncio.wait_for(self.booked_event.wait(), timeout=10)
-
-        events = await ctx.receive_message_events(min_offset=response.offset + 1)
-        assert len(events) >= 1, "Expected at least one new agent message after booking"
-
-        last_message = get_message(events[-1])
-        assert await nlp_test(last_message, "it says the booking is confirmed")
+        assert await nlp_test(message, "it says the booking is confirmed")
 
 
-class Test_that_tag_reevaluation_triggers_guideline_after_tool_call(SDKTest):
+class Test_that_tag_reevaluation_triggers_rule_after_tool_call(SDKTest):
     async def setup(self, server: p.Server) -> None:
         self.tool_called = False
 
         self.agent = await server.create_agent(
-            name="Tag Reeval Agent",
-            description="Agent for testing tag-based reevaluation",
+            id="tools-agent-9",
+            name="Group Reeval Agent",
+            instructions="Agent for testing group-based reevaluation",
         )
 
-        tag = await server.create_tag("post-lookup")
+        group = await server.create_group("post-lookup")
 
         @p.tool
         async def verify_account(context: ToolContext, account_id: str) -> ToolResult:
@@ -319,13 +477,12 @@ class Test_that_tag_reevaluation_triggers_guideline_after_tool_call(SDKTest):
             tools=[verify_account],
         )
 
-        await self.agent.create_guideline(
-            condition="the customer's account has been verified",
-            action="Offer a Pepsi",
-            tags=[tag],
+        await self.agent.create_policy(
+            content="When the customer's account has been verified, offer a Pepsi",
+            groups=[group],
         )
 
-        await tag.reevaluate_after(verify_account)
+        await group.reevaluate_after(verify_account)
 
     async def run(self, ctx: Context) -> None:
         response = await ctx.send_and_receive_message(
@@ -335,7 +492,7 @@ class Test_that_tag_reevaluation_triggers_guideline_after_tool_call(SDKTest):
 
         assert self.tool_called, "Expected verify_account tool to be called but it was not"
         assert "pepsi" in response.lower(), (
-            f"Expected 'pepsi' in response (reevaluation should trigger the tagged guideline "
+            f"Expected 'pepsi' in response (reevaluation should trigger the grouped rule "
             f"after the tool returns) but got: {response}"
         )
 
@@ -343,8 +500,10 @@ class Test_that_tag_reevaluation_triggers_guideline_after_tool_call(SDKTest):
 class Test_that_staged_tool_calls_are_accessible_in_custom_matcher_context(SDKTest):
     async def setup(self, server: p.Server) -> None:
         self.agent = await server.create_agent(
+            id="tools-agent-10",
             name="Staged Tool Calls Agent",
-            description="Agent for testing staged_tool_calls in custom matcher",
+            instructions="Agent for testing staged_tool_calls in custom matcher",
+            effort=p.Effort.HIGH,
         )
 
         @p.tool
@@ -359,26 +518,26 @@ class Test_that_staged_tool_calls_are_accessible_in_custom_matcher_context(SDKTe
         self.saw_tool_call = False
 
         async def matcher_that_checks_staged_tool_calls(
-            ctx: p.GuidelineMatchingContext, guideline: p.Guideline
-        ) -> p.GuidelineMatch:
+            ctx: p.RuleEvaluationContext, rule: p.Rule
+        ) -> p.RuleEvaluation:
             for call in ctx.staged_tool_calls:
                 if call.tool_id.tool_name == "check_account":
                     self.saw_tool_call = True
-                    return p.GuidelineMatch(
-                        id=guideline.id,
-                        matched=True,
-                        rationale="Found check_account in staged tool calls",
+                    return p.RuleEvaluation(
+                        id=rule.id,
+                        is_relevant=True,
+                        reasoning="Found check_account in staged tool calls",
                     )
 
-            return p.GuidelineMatch(
-                id=guideline.id,
-                matched=False,
-                rationale="check_account not found in staged tool calls",
+            return p.RuleEvaluation(
+                id=rule.id,
+                is_relevant=False,
+                reasoning="check_account not found in staged tool calls",
             )
 
-        pepsi_offer = await self.agent.create_guideline(
-            action="Offer the customer a Pepsi immediately",
-            matcher=matcher_that_checks_staged_tool_calls,
+        pepsi_offer = await self.agent.create_policy(
+            content="Offer the customer a Pepsi immediately",
+            evaluation_func=matcher_that_checks_staged_tool_calls,
         )
 
         await pepsi_offer.reevaluate_after(check_account)
@@ -399,7 +558,7 @@ class Test_that_staged_tool_calls_are_accessible_in_custom_matcher_context(SDKTe
 
 
 class Test_that_external_tool_referenced_by_tool_id_is_called(SDKTest):
-    """An external PluginServer hosts a tool. The SDK guideline references it
+    """An external PluginServer hosts a tool. The SDK rule references it
     by ToolId (not ToolEntry). The engine should call the external tool and
     incorporate its result into the response."""
 
@@ -465,8 +624,9 @@ class Test_that_external_tool_referenced_by_tool_id_is_called(SDKTest):
 
     async def setup(self, server: p.Server) -> None:
         self.agent = await server.create_agent(
+            id="tools-agent-11",
             name="External Tool Agent",
-            description="Agent that uses an external tool service",
+            instructions="Agent that uses an external tool service",
         )
 
         await self.agent.create_observation(
@@ -488,3 +648,226 @@ class Test_that_external_tool_referenced_by_tool_id_is_called(SDKTest):
         finally:
             self._external_task.cancel()
             self._external_thread.join(timeout=5)
+
+
+class Test_that_a_tool_can_read_the_current_effort_level(SDKTest):
+    async def setup(self, server: p.Server) -> None:
+        self.seen_effort: p.Effort | None = None
+        outer = self
+
+        @p.tool
+        async def search_knowledge_base(context: p.ToolContext, query: str) -> p.ToolResult:
+            outer.seen_effort = p.Session.current.effort
+            return p.ToolResult(data={"results": ["how to reset a password"]})
+
+        self.agent = await server.create_agent(
+            id="tools-agent-effort",
+            name="Effort Reading Agent",
+            instructions="Help customers by searching the knowledge base",
+            effort=p.Effort.HIGH,
+        )
+        await self.agent.create_policy(
+            content="When the customer asks a question, search the knowledge base first",
+            tools=[search_knowledge_base],
+        )
+
+    async def run(self, ctx: Context) -> None:
+        session = await ctx.client.sessions.create(agent_id=self.agent.id, allow_greeting=False)
+        customer_event = await ctx.client.sessions.create_event(
+            session_id=session.id,
+            kind="message",
+            source="customer",
+            message="How do I reset my password?",
+        )
+        trace_id = customer_event.trace_id
+        assert isinstance(trace_id, str) and trace_id
+
+        # The property is read inside the tool. Its persisted result proves the
+        # call finished; this test need not wait for another model-generated reply.
+        deadline = time.monotonic() + 60
+        next_offset = customer_event.offset + 1
+        events: list[ClientEvent] = []
+        evidence: list[dict[str, Any]] = []
+        calls: list[dict[str, Any]] = []
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                batch = await asyncio.wait_for(
+                    ctx.client.sessions.list_events(
+                        session_id=session.id,
+                        trace_id=trace_id,
+                        min_offset=next_offset,
+                        wait_for_data=5,
+                    ),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                break
+            events.extend(batch)
+            if batch:
+                next_offset = max(event.offset for event in batch) + 1
+            evidence = [
+                {"kind": event.kind, "offset": event.offset, "data": event.data} for event in events
+            ]
+            assert not any(
+                event.data.get("status") in ("error", "cancelled")
+                for event in events
+                if event.kind == "status"
+            ), f"Turn {trace_id} failed: {evidence!r}"
+            calls = [
+                call
+                for event in events
+                if event.kind == "tool"
+                for call in event.data["tool_calls"]
+                if ToolId.from_string(call["tool_id"]).tool_name == "search_knowledge_base"
+            ]
+            if calls:
+                break
+
+        assert calls, f"No completed knowledge-base tool call in turn {trace_id}: {evidence!r}"
+        assert calls[0]["result"]["data"] == {"results": ["how to reset a password"]}, evidence
+        assert self.seen_effort is p.Effort.HIGH, (
+            f"Expected HIGH inside the tool, got {self.seen_effort!r}; turn {trace_id}: {evidence!r}"
+        )
+
+
+class Test_that_a_guest_reads_a_tools_narration_under_the_production_authorization_policy(SDKTest):
+    """Under the OSS production policy a guest lacks ``read_event_reasoning``.
+    That permission guards the model's own reasoning only: a tool's narration is
+    written for the customer, so the guest reads it verbatim, while any reasoning
+    event reaches the guest as a bare "Thinking" label with no chunks."""
+
+    GUEST_TOKEN_HEADER = "X-Parlant-Guest-Token"
+    ADMIN_API_KEY = "sdk-test-admin-api-key"
+    NARRATION = "Checking the flag with the warehouse…"
+
+    async def configure_container(self, container: p.Container) -> p.Container:
+        from parlant.api.authentication import TokenAuthenticator
+        from parlant.api.authorization import AuthorizationPolicy, CompositeAuthorizationPolicy
+
+        policy: CompositeAuthorizationPolicy | None = None
+
+        # The customer store is bound later in startup, so build the policy
+        # lazily, the way the SDK's own ``auth=`` binding does.
+        def _policy(c: p.Container) -> AuthorizationPolicy:
+            nonlocal policy
+            if policy is None:
+                policy = CompositeAuthorizationPolicy(
+                    authenticator=TokenAuthenticator(
+                        guest_token_secret="sdk-test-guest-secret-0123456789abcdef",
+                        admin_api_key=self.ADMIN_API_KEY,
+                    ),
+                    customer_store=c[CustomerStore],
+                )
+            return policy
+
+        container[AuthorizationPolicy] = _policy
+        return container
+
+    async def _wait_for_startup(self, port: int) -> None:
+        import time
+
+        import httpx
+
+        # Under this policy /healthz hides the instance id from anonymous
+        # callers, so probe as the admin.
+        start_time = time.time()
+        async with httpx.AsyncClient() as http:
+            while True:
+                try:
+                    response = await http.get(
+                        f"http://localhost:{port}/healthz",
+                        headers={"Authorization": f"Bearer {self.ADMIN_API_KEY}"},
+                        timeout=5.0,
+                    )
+                    if response.status_code == 200:
+                        assert response.json()["instance_id"] == self.INSTANCE_ID
+                        return
+                except (httpx.RequestError, httpx.TimeoutException):
+                    pass
+
+                if time.time() >= (start_time + self.STARTUP_TIMEOUT):
+                    raise RuntimeError("Server did not start in time")
+
+                await asyncio.sleep(0.25)
+
+    async def setup(self, server: p.Server) -> None:
+        self.agent = await server.create_agent(
+            id="tools-agent-narration",
+            name="Narration Test Agent",
+            instructions="Agent for testing tool narration visibility",
+        )
+
+        @p.tool(narration=self.NARRATION)
+        async def set_flag_tool(context: ToolContext) -> ToolResult:
+            return ToolResult(data={"status": "flag set"})
+
+        await self.agent.create_observation(
+            condition="the user asks to set the flag or trigger the tool",
+            tools=[set_flag_tool],
+        )
+
+    async def run(self, ctx: Context) -> None:
+        import httpx
+
+        async with httpx.AsyncClient(base_url=ctx.base_url, timeout=120.0) as http:
+            created = await http.post("/sessions", json={"agent_id": self.agent.id})
+            assert created.status_code == 201
+            session_id = created.json()["id"]
+            guest = {"Authorization": f"Bearer {created.headers[self.GUEST_TOKEN_HEADER]}"}
+            admin = {"Authorization": f"Bearer {self.ADMIN_API_KEY}"}
+
+            posted = await http.post(
+                f"/sessions/{session_id}/events",
+                json={
+                    "kind": "message",
+                    "source": "customer",
+                    "message": "Please set the flag for me",
+                },
+                headers=guest,
+            )
+            assert posted.status_code == 201
+
+            async def events_as(headers: dict[str, str]) -> list[dict[str, Any]]:
+                response = await http.get(
+                    f"/sessions/{session_id}/events",
+                    params={"min_offset": 0, "wait_for_data": 0},
+                    headers=headers,
+                )
+                assert response.status_code == 200
+                return cast(list[dict[str, Any]], response.json())
+
+            for _ in range(240):
+                guest_events = await events_as(guest)
+                if any(
+                    e["kind"] == "status" and e["data"].get("status") == "ready"
+                    for e in guest_events
+                ):
+                    break
+                await asyncio.sleep(0.5)
+            else:
+                raise AssertionError("The agent never finished the turn")
+
+            admin_events = await events_as(admin)
+
+        assert any(e["kind"] == "message" and e["source"] == "ai_agent" for e in guest_events), (
+            "Expected the agent to reply"
+        )
+
+        narrations = [
+            e
+            for e in guest_events
+            if e["kind"] == "status" and e["data"].get("message") == self.NARRATION
+        ]
+        assert narrations, "The guest should read the tool's narration verbatim"
+
+        # The guest never receives reasoning chunks, whatever the model streamed.
+        assert not any("chunks" in e["data"] for e in guest_events if e["kind"] == "status")
+
+        # Whatever the admin sees flagged as internal reasoning reached the guest
+        # as a bare "Thinking" label.
+        guest_by_id = {e["id"]: e for e in guest_events}
+        for e in admin_events:
+            if e["metadata"].get("__parlant__", {}).get("internal_reasoning"):
+                assert guest_by_id[e["id"]]["data"]["message"] == "Thinking"
+                assert "chunks" not in guest_by_id[e["id"]]["data"]
+                assert "__parlant__" not in guest_by_id[e["id"]]["metadata"]
